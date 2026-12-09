@@ -10,7 +10,7 @@ import { User, Building2, Send, Info } from 'lucide-react';
 import DOMPurify from 'dompurify';
 import SignaturePad from './ui/SignaturePad';
 import SuccessMessage from './ui/SuccessMessage';
-import { sendToCRMTracker } from '@/lib/api';
+import { sendToCRMTracker, CrmRejectedError } from '@/lib/api';
 import { reportSubmission } from '@/lib/telemetry';
 import { saveLog, updateLog, LOGS_VIEW_ENABLED } from '@/lib/form-logs';
 import { buildEmailTemplateParams } from '@/lib/email-template';
@@ -137,18 +137,22 @@ export default function OutForm({ prefilledData }: OutFormProps = {}) {
 
   const withRetry = async (fn: () => Promise<void>, maxAttempts = 3): Promise<{ ok: boolean; attempts: number; error?: string }> => {
     const delays = [0, 1500, 3000];
+    let attemptsMade = 0;
     let lastError = '';
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (delays[attempt - 1] > 0) await new Promise(r => setTimeout(r, delays[attempt - 1]));
+      attemptsMade = attempt;
       try {
         await fn();
         return { ok: true, attempts: attempt };
       } catch (e) {
         lastError = e instanceof Error ? e.message : 'Error desconocido';
         console.warn(`[CRM] Reintento ${attempt}/${maxAttempts} fallido:`, lastError);
+        // Un rechazo definitivo (4xx) no se reintenta
+        if (e instanceof CrmRejectedError) break;
       }
     }
-    return { ok: false, attempts: maxAttempts, error: lastError };
+    return { ok: false, attempts: attemptsMade, error: lastError };
   };
 
   const onSubmit = useCallback(async (data: OutFormData) => {
@@ -216,7 +220,9 @@ export default function OutForm({ prefilledData }: OutFormProps = {}) {
     reportSubmission({ stage: 'received', status: 'ok', ...telemetryBase });
 
     // 1. Backend primero (con retry automático)
-    const crmResult = await withRetry(() => sendToCRMTracker(data, prefilledData?.selectedUnits));
+    // Mismo id en todos los reintentos del cliente (solo identificador: el CRM aún no deduplica por submissionId)
+    const submissionId = crypto.randomUUID();
+    const crmResult = await withRetry(() => sendToCRMTracker(data, prefilledData?.selectedUnits, submissionId), 2);
     backendOk = crmResult.ok;
     if (crmResult.ok) {
       updateLog(logId, { backendStatus: 'success', retryCount: crmResult.attempts - 1 });

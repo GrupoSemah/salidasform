@@ -1,14 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { isRateLimited, getClientIp } from '@/lib/email/rate-limit';
-import { fetchCrmTenantUnits } from '@/lib/crm-server';
+import { fetchCrmTenantUnits, getCrmAuthHeaders, evaluateCrmResponse, type CrmSalidaResponse } from '@/lib/crm-server';
 import { readBodyWithLimit } from '@/lib/http';
 
 export const runtime = 'nodejs';
 
 const CRM_API_URL = process.env.NEXT_PUBLIC_CRM_API_URL || 'http://localhost:4000/api/v1';
-const MAX_RETRIES = 3;
+const MAX_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 1000;
+const RATE_LIMIT_DELAY_MS = 2000;
 const MAX_SUBMISSIONS_PER_MINUTE = 10;
 // La firma en base64 es lo más pesado del payload
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -31,7 +33,7 @@ const CrmSalidaSchema = z.object({
   sucursal: z.string().min(1).max(100),
   bodegas: z.array(z.object({
     bodega: z.string().max(100),
-    locationId: z.string().max(100),
+    locationId: z.string().regex(/^L0(0[1-9]|1[0-1])$/, 'locationId inválido'),
   }).strict()).max(50).optional(),
   fechaDesocupacion: shortText,
   momentoDecision: longText,
@@ -49,23 +51,48 @@ const CrmSalidaSchema = z.object({
   nombreFirma: shortText,
   telefono: shortText.optional(),
   telefonoFirma: shortText.optional(),
+  submissionId: z.string().uuid().optional(),
   firmaDigital: z.string().max(1_500_000).optional(),
 }).strict();
 
-async function postWithRetry(body: unknown, attempt = 1): Promise<Response> {
-  const res = await fetch(`${CRM_API_URL}/salidas`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
-  });
+type PostResult = 'ok' | 'rejected' | 'unavailable';
 
-  if (!res.ok && attempt < MAX_RETRIES) {
-    await new Promise(r => setTimeout(r, RETRY_DELAY_MS * attempt));
-    return postWithRetry(body, attempt + 1);
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// Un solo JSON.stringify: el mismo string se firma y se envía. Cada intento
+// se re-firma (nonce y timestamp nuevos). Reintenta solo 5xx, red/timeout y un
+// 429 con espera corta; un 4xx o `success:false` es definitivo.
+async function postToCrm(payload: unknown): Promise<PostResult> {
+  const url = `${CRM_API_URL}/salidas`;
+  const rawBody = JSON.stringify(payload);
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    let retryDelay = RETRY_DELAY_MS;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getCrmAuthHeaders('POST', url, rawBody) },
+        body: rawBody,
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (res.ok) {
+        const json = await res.json().catch(() => null) as CrmSalidaResponse | null;
+        return evaluateCrmResponse(res.status, json);
+      }
+      if (res.status === 429) {
+        retryDelay = RATE_LIMIT_DELAY_MS;
+      } else if (res.status < 500) {
+        console.error('[crm-salida] CRM rechazó la salida', { status: res.status });
+        return 'rejected';
+      }
+      console.error('[crm-salida] CRM respondió con error', { status: res.status, attempt });
+    } catch (err) {
+      console.error('[crm-salida] Error de red hacia el CRM', { attempt, err: String(err) });
+    }
+    if (attempt < MAX_ATTEMPTS) await sleep(retryDelay);
   }
-
-  return res;
+  return 'unavailable';
 }
 
 export async function POST(req: NextRequest) {
@@ -120,32 +147,28 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  try {
-    const res = await postWithRetry(body);
+  // El reintento desde /logs trae `telefonoFirma`; el CRM espera `telefono`
+  const { telefonoFirma, ...rest } = body;
+  const payload = {
+    ...rest,
+    telefono: rest.telefono ?? telefonoFirma,
+    submissionId: rest.submissionId ?? randomUUID(),
+  };
 
-    if (!res.ok) {
-      console.error('[crm-salida] Backend rechazó el formulario', {
-        status: res.status,
-        bodega: body.numeroLocal,
-      });
-      return NextResponse.json(
-        { success: false, error: 'No se pudo registrar la salida.' },
-        { status: res.status >= 500 ? 502 : 400 },
-      );
-    }
-
-    console.log('[crm-salida] Registrado exitosamente', {
-      bodega: body.numeroLocal,
-      sucursal: body.sucursal,
-      momentoDecision: body.momentoDecision,
-    });
-    return NextResponse.json({ success: true });
-  } catch (err) {
-    console.error('[crm-salida] Error tras 3 intentos', {
-      bodega: body.numeroLocal,
-      sucursal: body.sucursal,
-      err: String(err),
-    });
-    return NextResponse.json({ success: false, error: 'No se pudo registrar la salida.' }, { status: 500 });
+  const result = await postToCrm(payload);
+  if (result !== 'ok') {
+    console.error('[crm-salida] Salida no registrada', { result, bodega: body.numeroLocal });
+    return NextResponse.json(
+      // retryable:false = el servidor ya agotó sus reintentos o el rechazo es definitivo
+      { success: false, error: 'No se pudo registrar la salida.', retryable: false },
+      { status: result === 'rejected' ? 400 : 502 },
+    );
   }
+
+  console.log('[crm-salida] Registrado exitosamente', {
+    bodega: body.numeroLocal,
+    sucursal: body.sucursal,
+    momentoDecision: body.momentoDecision,
+  });
+  return NextResponse.json({ success: true });
 }

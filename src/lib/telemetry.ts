@@ -17,8 +17,6 @@ export interface SubmissionTelemetryPayload {
   status: SubmissionStatus;
   sucursalRaw: string;
   tenantId: string;
-  clientName: string;
-  email: string;
   bodega: string;
   failureReason: string | null;
   clientTimestamp: string;
@@ -46,8 +44,6 @@ export function reportSubmission(input: ReportSubmissionInput): void {
       status: input.status,
       sucursalRaw: input.sucursalRaw,
       tenantId: input.tenantId,
-      clientName: input.clientName,
-      email: input.email,
       bodega: input.bodega,
       failureReason: input.failureReason ?? null,
       clientTimestamp: new Date().toISOString(),

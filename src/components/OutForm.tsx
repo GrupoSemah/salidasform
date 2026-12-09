@@ -12,7 +12,7 @@ import SignaturePad from './ui/SignaturePad';
 import SuccessMessage from './ui/SuccessMessage';
 import { sendToCRMTracker } from '@/lib/api';
 import { reportSubmission } from '@/lib/telemetry';
-import { saveLog, updateLog } from '@/lib/form-logs';
+import { saveLog, updateLog, LOGS_VIEW_ENABLED } from '@/lib/form-logs';
 import { buildEmailTemplateParams } from '@/lib/email-template';
 
 interface OutFormProps {
@@ -210,8 +210,6 @@ export default function OutForm({ prefilledData }: OutFormProps = {}) {
     const telemetryBase = {
       sucursalRaw: data.sucursal ?? '',
       tenantId: data.tenantId ?? '',
-      clientName: data.nombrePersona ?? '',
-      email: data.correoPersona ?? '',
       bodega: data.numeroLocal ?? '',
     };
 
@@ -305,9 +303,9 @@ export default function OutForm({ prefilledData }: OutFormProps = {}) {
     if (backendOk) {
       window.location.href = '/thanks';
     } else if (emailjsOk) {
-      setErrorMessage('El formulario fue enviado por correo, pero no pudo registrarse en el sistema. Puede reintentarlo desde /logs.');
+      setErrorMessage('El formulario fue enviado por correo, pero no pudo registrarse en el sistema.' + (LOGS_VIEW_ENABLED ? ' Puede reintentarlo desde /logs.' : ''));
     } else {
-      setErrorMessage('Error al enviar el formulario. El intento fue guardado — acceda a /logs para reintentarlo.');
+      setErrorMessage('Error al enviar el formulario. Intente nuevamente.' + (LOGS_VIEW_ENABLED ? ' El intento fue guardado, acceda a /logs para reintentarlo.' : ''));
     }
   }, [lastSubmitTime, signature, prefilledData]);
 

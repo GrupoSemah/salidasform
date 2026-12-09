@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { buildServiceHmacHeaders } from '@/lib/ponline-hmac';
+import { isRateLimited, getClientIp } from '@/lib/email/rate-limit';
 
 // Ruta EXACTA (sin querystring) del endpoint S2S en PonlineV2 — debe coincidir
 // con lo que firma este cliente y con `req.originalUrl` que recompone el
@@ -17,6 +18,7 @@ const PONLINE_PAYMENT_SESSION_PATH = '/api/service/payment-sessions';
 const SALIDAS_RETURN_PATH = '/';
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_SESSIONS_PER_MINUTE = 10;
 
 // Validación de entrada del front. Espejo (más laxo) del DTO real de
 // PonlineV2 (`CreatePaymentSessionSchema`) — la fuente de verdad de negocio
@@ -43,6 +45,8 @@ interface PonlineSessionSuccessResponse {
 // el API — documentar en el deploy si ambos hosts difieren.
 const resolveExpectedSessionOrigin = (): string | null => {
   const configuredFrontend = process.env.PONLINE_FRONTEND_ORIGIN?.trim();
+  // En producción no se acepta el fallback al origin del API
+  if (process.env.NODE_ENV === 'production' && !configuredFrontend) return null;
   const source = configuredFrontend && configuredFrontend.length > 0
     ? configuredFrontend
     : process.env.PONLINE_SERVICE_URL;
@@ -80,10 +84,13 @@ const isSafeSessionUrl = (rawUrl: string, expectedOrigin: string): boolean => {
   return hasSafeProtocol && parsed.origin === expectedOrigin;
 };
 
-const resolveReturnUrl = (req: NextRequest): string => {
+// En producción SALIDAS_PUBLIC_URL es obligatoria: el Host del request es
+// controlable por el cliente y no debe definir la returnUrl firmada.
+const resolveReturnUrl = (req: NextRequest): string | null => {
   const configuredBase = process.env.SALIDAS_PUBLIC_URL?.trim().replace(/\/$/, '');
-  const baseUrl = configuredBase && configuredBase.length > 0 ? configuredBase : req.nextUrl.origin;
-  return `${baseUrl}${SALIDAS_RETURN_PATH}`;
+  if (configuredBase && configuredBase.length > 0) return `${configuredBase}${SALIDAS_RETURN_PATH}`;
+  if (process.env.NODE_ENV === 'production') return null;
+  return `${req.nextUrl.origin}${SALIDAS_RETURN_PATH}`;
 };
 
 // Traduce el status HTTP que devuelve PonlineV2 a uno seguro para el front,
@@ -97,6 +104,13 @@ const mapUpstreamStatus = (upstreamStatus: number): number => {
 };
 
 export async function POST(req: NextRequest) {
+  if (isRateLimited(getClientIp(req.headers), 'payment-session', MAX_SESSIONS_PER_MINUTE)) {
+    return NextResponse.json(
+      { success: false, error: 'Demasiados intentos. Intenta de nuevo en unos minutos.' },
+      { status: 429 },
+    );
+  }
+
   const serviceUrl = process.env.PONLINE_SERVICE_URL;
   const keyId = process.env.PONLINE_HMAC_KEY_ID;
   const secret = process.env.PONLINE_HMAC_SECRET;
@@ -116,13 +130,17 @@ export async function POST(req: NextRequest) {
   const parsed = CreatePaymentSessionRequestSchema.safeParse(rawInput);
   if (!parsed.success) {
     return NextResponse.json(
-      { success: false, error: 'Datos inválidos', issues: parsed.error.flatten().fieldErrors },
+      { success: false, error: 'Datos inválidos' },
       { status: 400 },
     );
   }
 
   const { tenantId, siteCode } = parsed.data;
   const returnUrl = resolveReturnUrl(req);
+  if (!returnUrl || (process.env.NODE_ENV === 'production' && !resolveExpectedSessionOrigin())) {
+    console.error('[create-payment-session] Falta SALIDAS_PUBLIC_URL o PONLINE_FRONTEND_ORIGIN en producción');
+    return NextResponse.json({ success: false, error: 'Servicio de pago no disponible' }, { status: 500 });
+  }
 
   // Serializado UNA sola vez: el mismo string se firma y se envía como body,
   // para que el hash que recalcula PonlineV2 sobre el rawBody coincida byte a

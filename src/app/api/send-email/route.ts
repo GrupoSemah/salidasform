@@ -4,6 +4,7 @@ import { sendEmailSchema } from '@/lib/email/schema';
 import { resolveRecipients } from '@/lib/email/recipients';
 import { buildSalidaEmailHtml } from '@/lib/email/salida-template';
 import { isRateLimited, getClientIp } from '@/lib/email/rate-limit';
+import { readBodyWithLimit } from '@/lib/http';
 
 // Resend usa el SDK de Node — nunca puede correr en el runtime Edge.
 export const runtime = 'nodejs';
@@ -32,18 +33,16 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // El header Content-Length es opcional (ej. Transfer-Encoding: chunked) y
-  // un cliente malicioso puede omitirlo para saltarse el chequeo previo.
-  // Se lee el body completo como ArrayBuffer y se valida su tamaño real
-  // antes de intentar parsearlo, evitando bufferizar payloads gigantes.
-  const buf = await req.arrayBuffer();
-  if (buf.byteLength > MAX_BODY_BYTES) {
+  // Content-Length es opcional y falsificable: se revisa si viene y además se
+  // lee en streaming cortando al superar el tope, sin bufferizar payloads gigantes.
+  const text = await readBodyWithLimit(req, MAX_BODY_BYTES);
+  if (text === null) {
     return NextResponse.json({ ok: false, error: 'Solicitud demasiado grande.' }, { status: 413 });
   }
 
   let rawInput: unknown;
   try {
-    rawInput = JSON.parse(new TextDecoder().decode(buf));
+    rawInput = JSON.parse(text);
   } catch {
     return NextResponse.json({ ok: false, error: 'Body inválido.' }, { status: 400 });
   }

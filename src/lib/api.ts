@@ -1,27 +1,22 @@
 // API client para enviar datos al CRM Tracker
 import type {
   OutFormData,
-  TenantLookupResponse,
   TenantUnitsResponse,
   CreatePaymentSessionResponse,
   TenantUnit,
   CrmSalidaBodega,
 } from '@/types';
 
-const API_URL = process.env.NEXT_PUBLIC_CRM_API_URL || 'http://localhost:4000/api/v1';
-
-// Busca un tenant por su ID en el backend
-export const lookupTenant = async (tenantId: string): Promise<TenantLookupResponse> => {
-  const response = await fetch(`${API_URL}/tenants/lookup/${tenantId}`);
-  const data = await response.json() as TenantLookupResponse;
-  return data;
-};
-
-// Obtiene las unidades activas de un tenant junto con su resumen financiero
+// Obtiene las unidades activas de un tenant (datos enmascarados) vía la API
+// route interna; el navegador ya no consulta al CRM directamente
 export const getTenantUnits = async (tenantId: string): Promise<TenantUnitsResponse> => {
-  const response = await fetch(`${API_URL}/tenants/${tenantId}/units`);
+  const response = await fetch('/api/tenant-units', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tenantId }),
+  });
   if (!response.ok) {
-    const errorData = await response.json() as { message?: string };
+    const errorData = await response.json().catch(() => ({})) as { message?: string };
     throw new Error(errorData.message || `Error ${response.status}`);
   }
   const data = await response.json() as TenantUnitsResponse;
@@ -80,8 +75,8 @@ export const sendToCRMTracker = async (
   });
 
   if (!response.ok) {
-    const err = await response.json().catch(() => ({})) as Record<string, unknown>;
-    throw new Error(`CRM error ${response.status}: ${JSON.stringify(err)}`);
+    const err = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(err.error || `CRM error ${response.status}`);
   }
 };
 

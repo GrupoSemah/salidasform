@@ -31,9 +31,13 @@ export const getTenantUnits = async (tenantId: string): Promise<TenantUnitsRespo
 // antes solo se enviaba `numeroLocal` (comma-separated) y `sucursal` (single),
 // perdiendo a qué sucursal pertenece cada bodega individual.
 // Los campos legacy (`numeroLocal`, `sucursal`) se mantienen para retrocompatibilidad.
+// Error definitivo (4xx distinto de 429, o retryable:false del servidor): reintentar no sirve
+export class CrmRejectedError extends Error {}
+
 export const sendToCRMTracker = async (
   data: OutFormData,
-  selectedUnits?: TenantUnit[]
+  selectedUnits?: TenantUnit[],
+  submissionId?: string
 ): Promise<void> => {
   const bodegas: CrmSalidaBodega[] = (selectedUnits ?? []).map((u) => ({
     bodega: u.unitNumber,
@@ -71,12 +75,18 @@ export const sendToCRMTracker = async (
       nombreFirma: data.nombreFirma,
       telefono: data.telefonoFirma,
       firmaDigital: data.firmaDigital,
+      submissionId,
     }),
   });
 
   if (!response.ok) {
-    const err = await response.json().catch(() => ({})) as { error?: string };
-    throw new Error(err.error || `CRM error ${response.status}`);
+    const err = await response.json().catch(() => ({})) as { error?: string; retryable?: boolean };
+    const message = err.error || `CRM error ${response.status}`;
+    // 4xx definitivo, o el servidor avisó que ya agotó sus reintentos
+    if ((response.status >= 400 && response.status < 500 && response.status !== 429) || err.retryable === false) {
+      throw new CrmRejectedError(message);
+    }
+    throw new Error(message);
   }
 };
 

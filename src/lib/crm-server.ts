@@ -87,6 +87,56 @@ export const buildCrmServiceHeaders = (
 
 let warnedUnsigned = false;
 
+interface CrmItemResult {
+  success?: unknown;
+  crmRecordId?: unknown;
+  salidaDataId?: unknown;
+}
+export interface CrmSalidaResponse extends CrmItemResult {
+  results?: unknown;
+  failed?: unknown;
+}
+
+const hasRecordId = (item: CrmItemResult): boolean =>
+  typeof item.crmRecordId === 'string' || typeof item.salidaDataId === 'string';
+
+// Un success:false con id de registro significa que la salida YA existe (p. ej. un
+// reintento tras timeout): se trata como registrada. Sin id es un rechazo real.
+const isRegistered = (item: CrmItemResult): boolean =>
+  item.success === true ? true : item.success === false && hasRecordId(item);
+
+// Éxito completo: 201 con success:true. Un 200/207 solo vale si TODO quedó
+// registrado (cada bodega con éxito o ya existente); un 200 con success:true
+// sin ids se considera fallo parcial.
+export const evaluateCrmResponse = (status: number, json: CrmSalidaResponse | null): 'ok' | 'rejected' => {
+  if (!json) return status === 201 ? 'ok' : 'rejected';
+  if (Array.isArray(json.results)) {
+    const items = json.results as CrmItemResult[];
+    const allDone = items.length > 0 && items.every(isRegistered);
+    const hasFailed = Array.isArray(json.failed) && json.failed.length > 0;
+    return allDone && !hasFailed ? 'ok' : 'rejected';
+  }
+  if (Array.isArray(json.failed) && json.failed.length > 0) return 'rejected';
+  if (status === 201) return json.success === false && !hasRecordId(json) ? 'rejected' : 'ok';
+  if (json.success === true) return hasRecordId(json) ? 'ok' : 'rejected';
+  return isRegistered(json) ? 'ok' : 'rejected';
+};
+
+
+// Cabeceras de servicio para el CRM. Sin CRM_SERVICE_* se envía sin firma
+// (el CRM arranca en modo log) y se avisa una sola vez. Llamar en CADA intento
+// para que el nonce y el timestamp sean nuevos.
+export const getCrmAuthHeaders = (method: string, url: string, rawBody = ''): Record<string, string> => {
+  const keyId = process.env.CRM_SERVICE_KEY_ID;
+  const secret = process.env.CRM_SERVICE_SECRET;
+  if (keyId && secret) return buildCrmServiceHeaders(method, url, keyId, secret, rawBody);
+  if (!warnedUnsigned) {
+    warnedUnsigned = true;
+    console.warn('[crm] CRM_SERVICE_KEY_ID / CRM_SERVICE_SECRET no configuradas: las peticiones al CRM van sin firmar');
+  }
+  return {};
+};
+
 // Consulta cruda (sin enmascarar) al CRM. La usan /api/tenant-units y
 // /api/crm-salida. `data` es null si el CRM falla o responde algo que no
 // cumple el schema (status 502 en ese caso)
@@ -94,18 +144,7 @@ export const fetchCrmTenantUnits = async (
   tenantId: string
 ): Promise<{ status: number; data: CrmTenantUnits | null }> => {
   const url = `${API_URL}/tenants/${encodeURIComponent(tenantId)}/units`;
-  const keyId = process.env.CRM_SERVICE_KEY_ID;
-  const secret = process.env.CRM_SERVICE_SECRET;
-
-  let headers: Record<string, string> = {};
-  if (keyId && secret) {
-    headers = buildCrmServiceHeaders('GET', url, keyId, secret);
-  } else if (!warnedUnsigned) {
-    warnedUnsigned = true;
-    console.warn('[crm] CRM_SERVICE_KEY_ID / CRM_SERVICE_SECRET no configuradas: las peticiones al CRM van sin firmar');
-  }
-
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+  const response = await fetch(url, { headers: getCrmAuthHeaders('GET', url), signal: AbortSignal.timeout(10000) });
   if (!response.ok) return { status: response.status, data: null };
   const parsed = CrmTenantUnitsSchema.safeParse(await response.json().catch(() => null));
   if (!parsed.success) return { status: 502, data: null };
